@@ -816,8 +816,19 @@ echo "=== Patches Applied and Verified Successfully! ==="
 # so that condition is benign here and must not abort the chain before unnerfcc
 # runs (2026-11-10: it aborted a 2.1.321 apply, leaving the binary un-nerf-free).
 # It is surfaced as a version-conditional skip instead.
+# The per-item patch listing marks each entry with a leading glyph: ✓ for
+# applied, ✗ for failed. Both are INDENTED, so the column-0 anchors above
+# cannot reach them, and a failed entry went uncounted: the 2026-12-07 2.1.321
+# apply printed "✗ Reminder: Nested memory reference (override): unknown
+# placeholder" while install.py counted zero failures and verify.py then
+# certified "no failure markers" over a real per-item failure.
+# The GLYPH disambiguates here, not the column: that run carried 46 "✓"
+# lines and exactly 1 "✗", and every free-text per-prompt description the
+# column-0 anchors exist to exclude carries "✓". So match "✗" at any
+# indentation.
 TWEAKCC_FAIL_PATTERNS = [r"^patch: .*: failed to ", r"^inline-blob: failed", r"^Error: ",
-                         r"^\u2716 Error(?! downloading system prompts)",
+                         r"^✖ Error(?! downloading system prompts)",
+                         r"^\s*✗ ",
                          r"^Failed to read markdown file", r"\[FAILED"]
 # Version-conditional skips worth surfacing (not the free-text descriptions).
 TWEAKCC_SKIP_PATTERN = r"\bskipping\b|^Skipped \d+ up-to-date|^Unresolved placeholder|^\u2716 Error downloading system prompts"
