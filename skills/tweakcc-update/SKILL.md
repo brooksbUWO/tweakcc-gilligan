@@ -115,7 +115,7 @@ If a gate fails, fix the cause and run that gate again. Never force past a gate,
 |---|---|---|
 | 1 | Run `python scripts/install.py --prepare`. It is safe inside a CC session. | The log shows `Recorded target version @<ver>`, `tweakcc-fixed checked out at <tag> (<sha>) for CC <ver>`, and a dist build. On Windows, it also makes sure that `~/.local/bin/python3.bat` exists. |
 | 2 | Close ALL Claude Code sessions (terminal and editor). | No `claude.exe` runs. |
-| 3 | Run `%USERPROFILE%\.tweakcc-gilligan\apply-external.bat` (Windows) or `~/.tweakcc-gilligan/apply-external.sh` (Unix). | `tweakcc-fixed applied successfully`, and then `unnerfcc applied successfully`. |
+| 3 | Run `%USERPROFILE%\.tweakcc-gilligan\apply-external.bat` (Windows) or `~/.tweakcc-gilligan/apply-external.sh` (Unix). The script asks for a commit message. Then it commits and pushes the unnerfcc dev clone (`--publish`). It runs `--prepare` as the dry run, and it waits for a key before the apply. | `--prepare installs this commit` (or `publish skipped` when no dev clone exists), then `Rule-set pre-flight check clean`, then `tweakcc-fixed applied successfully` and `unnerfcc applied successfully`. |
 | 4 | Verify the result. | `verify.py` prints the two version lines, and all three content sources PASS. |
 
 ## STOP: if the apply fails, find the cause before you run it again
@@ -167,6 +167,17 @@ On Linux/macOS:
 ```bash
 ~/.tweakcc-gilligan/apply-external.sh
 ```
+
+The apply installs unnerfcc from the runtime clone `~/.tweakcc-gilligan/repos/unnerfcc`. `--prepare` syncs that clone from `brooksbUWO/unnerfcc` master and discards local edits in it. So only pushed work reaches the binary. `--publish` closes that gap. It commits the uncommitted work of the dev clone with the message that you type, and it pushes master. It finds the dev clone from `--dev-repo`, then `UNNERFCC_DEV_REPO`, then `<project root>/unnerfcc`. If no dev clone exists, it skips the step.
+
+`--publish` stops in four cases:
+
+- The origin is not the install source.
+- The branch is not master.
+- There are uncommitted changes and no message.
+- Origin has commits that the dev clone lacks. Pull first.
+
+The `--prepare` step replays every rule in the fresh runtime clone with the same code that the apply uses. That replay is the dry run. If it reports a FAILED or shadowed rule, the script stops before the binary changes.
 
 Or run `install.py` with `--apply` directly in a shell outside Claude Code:
 

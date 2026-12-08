@@ -51,6 +51,12 @@ UPSTREAM_PROBES = {
     "unnerfcc": ("https://github.com/lukehutch/unnerfcc.git", "main"),
 }
 
+# The unnerfcc fork the apply chain installs from. --prepare clones it into the
+# disposable runtime clone, so only PUSHED work reaches the binary; --publish
+# pushes the dev clone's work there first.
+UNNERFCC_URL = "https://github.com/brooksbUWO/unnerfcc.git"
+UNNERFCC_BRANCH = "master"
+
 # Matches upstream sync-commit subjects like "sync to Claude Code v2.1.235",
 # "sync prompts to Claude Code v2.1.222", and "support Claude Code v2.1.258"
 # (upstream has no releases; the subject is the only version signal).
@@ -525,7 +531,153 @@ def checkout_exact(repo, sha):
     run_cmd(["git", "-C", str(repo), "checkout", "-q", sha], timeout=30)
     run_cmd(["git", "-C", str(repo), "reset", "--hard", "-q", sha], timeout=30)
 
-def prepare_stage(pinned_target=None):
+def _norm_url(url):
+    url = (url or "").strip().rstrip("/")
+    return url[:-4] if url.endswith(".git") else url
+
+
+def resolve_dev_repo(arg=None):
+    """The unnerfcc dev clone to publish from: --dev-repo, else UNNERFCC_DEV_REPO,
+    else <project root>/unnerfcc when this script runs from a project-local skill
+    (<root>/.claude/skills/tweakcc-update/scripts). None when no clone exists, so
+    an installed plugin copy with no dev clone skips the publish step."""
+    cand = arg or os.environ.get("UNNERFCC_DEV_REPO")
+    if not cand:
+        parents = pathlib.Path(__file__).resolve().parents
+        if len(parents) < 5:
+            return None
+        cand = str(parents[4] / "unnerfcc")
+    p = pathlib.Path(cand)
+    return str(p) if (p / ".git").exists() else None
+
+
+def publish_stage(dev_repo, message, expected_url=UNNERFCC_URL, branch=UNNERFCC_BRANCH):
+    """Commit the dev clone's uncommitted work with `message`, then push `branch`
+    to origin, so the runtime clone that --prepare syncs holds the work.
+    Returns the pushed sha, or None when no dev clone is configured.
+    Dies on: a wrong origin, a wrong branch, uncommitted work with no message,
+    or an origin that is ahead (pull first; never force)."""
+    if not dev_repo:
+        log("No unnerfcc dev clone found (set UNNERFCC_DEV_REPO or --dev-repo); publish skipped. "
+            "The apply installs what is already pushed.")
+        return None
+    repo = pathlib.Path(dev_repo)
+    if not (repo / ".git").exists():
+        die(f"{repo} is not a git clone.", "Point --dev-repo or UNNERFCC_DEV_REPO at the unnerfcc dev clone.")
+    g = lambda *a: run_cmd(["git", "-C", str(repo), *a], timeout=120).strip()
+    # Every effective URL must be the install source: the fetch URL, and each push
+    # URL (remote.origin.pushurl can send a push somewhere else than the fetch URL).
+    urls = [g("remote", "get-url", "origin")] + g("remote", "get-url", "--push", "--all", "origin").splitlines()
+    wrong = [u for u in urls if u.strip() and _norm_url(u) != _norm_url(expected_url)]
+    if wrong:
+        die(f"{repo} origin uses {', '.join(wrong)}, but the apply installs from {expected_url}.",
+            "Publish from the clone whose origin fetch and push URLs are the install source.")
+    current = g("branch", "--show-current")
+    if current != branch:
+        die(f"{repo} is on branch '{current}', but the apply installs '{branch}'.",
+            f"Check out {branch} in the dev clone, then run the script again.")
+    if g("status", "--porcelain"):
+        msg = (message or "").strip()
+        if not msg:
+            die(f"{repo} has uncommitted changes and no commit message was given.",
+                "Run the script again and type a commit message that states the intent of the change.")
+        g("add", "-A")
+        g("commit", "-q", "-m", msg)
+        log(f"  [OK] Committed the dev clone's changes: {msg}")
+    # Full refspecs, so remote.origin.fetch and remote.origin.push cannot change
+    # which ref is read or written. No "+": a rewritten remote history fails loudly.
+    tracking = f"refs/remotes/origin/{branch}"
+    g("fetch", "-q", "origin", f"refs/heads/{branch}:{tracking}")
+    behind = int(g("rev-list", "--count", f"HEAD..{tracking}") or "0")
+    if behind:
+        die(f"origin/{branch} has {behind} commit(s) that the dev clone lacks.",
+            f"Pull origin/{branch} into the dev clone and resolve any conflict, then run the script again. Never force-push.")
+    ahead = int(g("rev-list", "--count", f"{tracking}..HEAD") or "0")
+    if ahead:
+        g("push", "-q", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
+        log(f"  [OK] Pushed {ahead} commit(s) to {expected_url} {branch}")
+    sha = g("rev-parse", "HEAD")
+    # Read the branch from the remote itself, not from a local tracking ref.
+    remote_line = g("ls-remote", "origin", f"refs/heads/{branch}")
+    remote_sha = remote_line.split()[0] if remote_line else ""
+    if remote_sha != sha:
+        die(f"{expected_url} {branch} is at {remote_sha[:7] or 'nothing'}, not at the dev clone HEAD {sha[:7]}.",
+            "Read the git output above, fix the push, then run the script again.")
+    log(f"  [OK] {expected_url} {branch} is at {sha[:7]}; --prepare installs this commit")
+    return sha
+
+
+def external_script_text(platform, install_py, verify_py, pinned_target):
+    """The external apply script: publish the dev clone, prepare (its rule replay in
+    the fresh runtime clone is the dry run), pause for review, apply, verify."""
+    pin = f" --target-version {pinned_target}" if pinned_target else ""
+    if platform == "win32":
+        return f"""@echo off
+echo === tweakcc-gilligan: publish, dry run, apply ===
+echo Step 1 of 4: commit and push the unnerfcc dev clone.
+set "UNNERF_MSG="
+set /p "UNNERF_MSG=Commit message for uncommitted unnerfcc changes (press Enter if there are none): "
+python "{install_py}" --publish --message "%UNNERF_MSG%"
+if %errorlevel% neq 0 (
+    echo install.py --publish failed!
+    pause
+    exit /b 1
+)
+echo Step 2 of 4: prepare. The rule replay below is the dry run.
+python "{install_py}" --prepare --no-external-script{pin}
+if %errorlevel% neq 0 (
+    echo install.py --prepare failed! Nothing was applied to the binary.
+    pause
+    exit /b 1
+)
+echo Step 3 of 4: read the dry run above. Close ALL Claude Code sessions now.
+echo Press a key to apply to the binary, or close this window to stop.
+pause
+python "{install_py}" --apply
+if %errorlevel% neq 0 (
+    echo install.py --apply failed!
+    pause
+    exit /b 1
+)
+echo Step 4 of 4: verify.
+python "{verify_py}"
+if %errorlevel% neq 0 (
+    echo verify.py failed!
+    pause
+    exit /b 1
+)
+echo === Published, applied, and verified ===
+pause
+"""
+    return f"""#!/usr/bin/env bash
+set -e
+echo "=== tweakcc-gilligan: publish, dry run, apply ==="
+echo "Step 1 of 4: commit and push the unnerfcc dev clone."
+read -r -p "Commit message for uncommitted unnerfcc changes (press Enter if there are none): " UNNERF_MSG
+python3 "{install_py}" --publish --message "$UNNERF_MSG"
+echo "Step 2 of 4: prepare. The rule replay below is the dry run."
+python3 "{install_py}" --prepare --no-external-script{pin}
+echo "Step 3 of 4: read the dry run above. Close ALL Claude Code sessions now."
+read -r -p "Press Enter to apply to the binary, or Ctrl+C to stop. " _
+python3 "{install_py}" --apply
+echo "Step 4 of 4: verify."
+python3 "{verify_py}"
+echo "=== Published, applied, and verified ==="
+"""
+
+
+def write_if_changed(path, text):
+    """Write only when the content differs. The running external script calls
+    --prepare, which regenerates that same script; cmd.exe reads a running
+    batch file from disk by offset, so rewriting it mid-run corrupts the run."""
+    path = pathlib.Path(path)
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return False
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+def prepare_stage(pinned_target=None, write_external_script=True):
     log("=== Stage 1: Preparing tweakcc-gilligan Setup ===")
     preflight_checks(require_no_claude=False)
     ensure_python3_shim()
@@ -538,7 +690,7 @@ def prepare_stage(pinned_target=None):
     # (observed: a 143-commit-stale tweakcc-fixed pinned the target at an old
     # version while newer catalogs sat unfetched).
     tweakcc_repo, twk_sha = ensure_repo("tweakcc-fixed", "https://github.com/skrabe/tweakcc-fixed.git", version_source=True)
-    unnerf_repo, unf_sha = ensure_repo("unnerfcc", "https://github.com/brooksbUWO/unnerfcc.git", branch="master", version_source=True)
+    unnerf_repo, unf_sha = ensure_repo("unnerfcc", UNNERFCC_URL, branch=UNNERFCC_BRANCH, version_source=True)
     lcc_repo, lcc_sha = ensure_repo("lobotomized-claude-code", "https://github.com/skrabe/lobotomized-claude-code.git")
 
     # Recipe Step 3: Determine the greatest-common-version target (from the now-current clones).
@@ -759,41 +911,19 @@ def prepare_stage(pinned_target=None):
     # Generate External Apply Script (to respect hard session boundary)
     install_py_path = pathlib.Path(__file__).resolve().as_posix()
     verify_py_path = (pathlib.Path(__file__).resolve().parent / "verify.py").as_posix()
-    if sys.platform == "win32":
-        ext_script = GILLIGAN_DIR / "apply-external.bat"
-        script_content = f"""@echo off
-echo === Applying tweakcc-fixed and unnerfcc Patches ===
-echo Please ensure all Claude Code sessions are closed!
-pause
-python "{install_py_path}" --apply
-if errorlevel 1 (
-    echo install.py --apply failed!
-    pause
-    exit /b 1
-)
-python "{verify_py_path}"
-if errorlevel 1 (
-    echo verify.py failed!
-    pause
-    exit /b 1
-)
-echo === Patches Applied and Verified Successfully! ===
-pause
-"""
-        ext_script.write_text(script_content, encoding="utf-8")
-        log(f"  [OK] Generated external apply script: {ext_script}")
+    ext_script = GILLIGAN_DIR / ("apply-external.bat" if sys.platform == "win32" else "apply-external.sh")
+    if not write_external_script:
+        # The external script itself runs this prepare. cmd.exe reads a running
+        # batch file by byte offset, so rewriting it here would corrupt the run.
+        log(f"  [OK] External apply script left as is (--no-external-script): {ext_script}")
     else:
-        ext_script = GILLIGAN_DIR / "apply-external.sh"
-        script_content = f"""#!/usr/bin/env bash
-set -e
-echo "=== Applying tweakcc-fixed and unnerfcc Patches ==="
-python3 "{install_py_path}" --apply
-python3 "{verify_py_path}"
-echo "=== Patches Applied and Verified Successfully! ==="
-"""
-        ext_script.write_text(script_content, encoding="utf-8")
-        ext_script.chmod(0o755)
-        log(f"  [OK] Generated external apply script: {ext_script}")
+        script_content = external_script_text(sys.platform, install_py_path, verify_py_path, pinned_target)
+        if write_if_changed(ext_script, script_content):
+            log(f"  [OK] Generated external apply script: {ext_script}")
+        else:
+            log(f"  [OK] External apply script unchanged: {ext_script}")
+        if sys.platform != "win32":
+            ext_script.chmod(0o755)
 
     log("\n=== Stage 1 Complete ===")
     log(f"To complete patching outside Claude Code, run: {ext_script}")
@@ -968,6 +1098,16 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Execute binary patchers (must run outside active CC session)")
     parser.add_argument("--verify", action="store_true", help="Run verification check on binary")
     parser.add_argument("--clean-backup", action="store_true", help="Clear poisoned tweakcc backup files")
+    parser.add_argument("--publish", action="store_true",
+                        help="Commit the unnerfcc dev clone's changes with --message and push them, "
+                             "so the next --prepare installs them")
+    parser.add_argument("--message", default="", help="Commit message for --publish")
+    parser.add_argument("--no-external-script", action="store_true", dest="no_external_script",
+                        help="With --prepare: do not write the external apply script (the "
+                             "external script passes this, because it must not rewrite itself)")
+    parser.add_argument("--dev-repo", default=None, dest="dev_repo",
+                        help="unnerfcc dev clone for --publish (default: UNNERFCC_DEV_REPO, "
+                             "else <project root>/unnerfcc)")
     parser.add_argument("--target-version", default=None, dest="target_version", metavar="X.Y.Z",
                         help="Pin the recorded target to this version instead of the check's "
                              "RESULT. For shipping a content remediation against the installed "
@@ -984,13 +1124,16 @@ def main():
     try:
         if args.clean_backup:
             clean_poisoned_backup()
+        elif args.publish:
+            publish_stage(resolve_dev_repo(args.dev_repo), args.message)
         elif args.verify:
             verify_script = pathlib.Path(__file__).resolve().parent / "verify.py"
             sys.exit(subprocess.call([sys.executable, str(verify_script)]))
         elif args.apply:
             apply_stage()
         else:
-            prepare_stage(pinned_target=args.target_version)
+            prepare_stage(pinned_target=args.target_version,
+                          write_external_script=not args.no_external_script)
     finally:
         remove_lock()
 
