@@ -525,7 +525,7 @@ def checkout_exact(repo, sha):
     run_cmd(["git", "-C", str(repo), "checkout", "-q", sha], timeout=30)
     run_cmd(["git", "-C", str(repo), "reset", "--hard", "-q", sha], timeout=30)
 
-def prepare_stage():
+def prepare_stage(pinned_target=None):
     log("=== Stage 1: Preparing tweakcc-gilligan Setup ===")
     preflight_checks(require_no_claude=False)
     ensure_python3_shim()
@@ -575,7 +575,32 @@ def prepare_stage():
             f"check_version_intersection.py output format drifted; raw output above. Fix the parser or the script.")
     greatest_common_version = m.group(1)
 
-    # Record the greatest-common-version target for apply stage (do NOT run npm install during prepare)
+    # An explicit --target-version pins a DELIBERATELY older target, so a
+    # content remediation can ship against the installed binary without being
+    # dragged into a version update (hard rule 7: never mix the two jobs).
+    # RESULT names the newest SERVABLE catalog, which rises whenever an upstream
+    # publishes, so without a pin --prepare would keep re-targeting that newer
+    # version and the recorded target would never match the installed binary.
+    pinned = pinned_target
+    if pinned:
+        applicable = re.search(r"^APPLICABLE:[^=\n]*= (\d+\.\d+\.\d+)",
+                               version_check_out, re.MULTILINE)
+        servable = {applicable.group(1)} if applicable else set()
+        servable.add(greatest_common_version)
+        if pinned not in servable:
+            die(f"--target-version {pinned} is not a servable target "
+                f"(the check reports APPLICABLE "
+                f"{applicable.group(1) if applicable else 'unknown'} and RESULT "
+                f"{greatest_common_version}).",
+                "Pin a version whose prompt catalog can be resolved, or drop the "
+                "flag to take RESULT. A target with no catalog dies later in "
+                "sync-version.mjs with 'prompts-<ver>.json not found'.")
+        if pinned != greatest_common_version:
+            log(f"  [WARN] Pinned target @{pinned} is older than RESULT "
+                f"@{greatest_common_version}; this prepare targets the pin.")
+        greatest_common_version = pinned
+
+    # Record the target for the apply stage (do NOT run npm install during prepare)
     target_version_file = GILLIGAN_DIR / "target_version.txt"
     target_version_file.write_text(greatest_common_version, encoding="utf-8")
     log(f"  [OK] Recorded target version @{greatest_common_version} for apply stage")
@@ -932,6 +957,11 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Execute binary patchers (must run outside active CC session)")
     parser.add_argument("--verify", action="store_true", help="Run verification check on binary")
     parser.add_argument("--clean-backup", action="store_true", help="Clear poisoned tweakcc backup files")
+    parser.add_argument("--target-version", default=None, dest="target_version", metavar="X.Y.Z",
+                        help="Pin the recorded target to this version instead of the check's "
+                             "RESULT. For shipping a content remediation against the installed "
+                             "binary without starting a version update. Refused unless the "
+                             "version is servable (APPLICABLE or RESULT).")
     parser.add_argument("--max-seconds", type=float, default=1800.0, dest="max_seconds",
                         help="Hard wall-clock ceiling in seconds; the process exits with code 3 when it fires (default: 1800)")
     parser.add_argument("--watchdog-probe", type=float, default=0.0, dest="watchdog_probe",
@@ -949,7 +979,7 @@ def main():
         elif args.apply:
             apply_stage()
         else:
-            prepare_stage()
+            prepare_stage(pinned_target=args.target_version)
     finally:
         remove_lock()
 

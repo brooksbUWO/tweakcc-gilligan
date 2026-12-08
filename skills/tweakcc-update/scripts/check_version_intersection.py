@@ -239,21 +239,40 @@ def main():
         else:
             print(f"  {repo:<22}: UNKNOWN (see warning above)")
 
-    # The common version is what BOTH patcher projects support, so take the
-    # MINIMUM across the upstreams. The local fork catalogs lag upstream and
-    # only describe readiness, never the target.
-    certain = len(upstream_versions) == len(UPSTREAM_COMMIT_SPECS)
+    # A target is only real when a prompt catalog for it can actually be
+    # obtained. sync-version.mjs resolves a catalog in this order (see its
+    # loadStringsFile): the fork's OWN data/prompts/prompts-<ver>.json, then a
+    # local tweakcc-fixed clone, then a download from skrabe/tweakcc-fixed.
+    # lukehutch/unnerfcc is never a prompt source -- it is an upstream-sync
+    # signal only -- so it must not constrain the target.
+    #
+    # Taking min() across the two upstream maxima named a version NEITHER
+    # servable set contained: lukehutch published only prompts-2.1.329.json
+    # while skrabe went 2.1.328 -> 2.1.330, so min(2.1.329, 2.1.336) = 2.1.329
+    # and sync-version.mjs then died with "prompts-2.1.329.json not found on
+    # skrabe/tweakcc-fixed GitHub". The two catalog sets can be disjoint, in
+    # which case a "greatest common version" does not exist at all.
+    servable = set(unf_versions or ()) | set(twk_versions or ())
+    skrabe_upstream = get_upstream_catalog_versions("skrabe/tweakcc-fixed")
+    servable |= skrabe_upstream
+    certain = bool(servable)
     if certain:
-        target = sort_versions(upstream_versions)[0]
+        target = sort_versions(servable)[-1]
+        unreachable = [v for v in upstream_versions if v not in servable]
+        if unreachable:
+            print(f"NOTE: upstream names {', '.join(sorted(set(unreachable)))}, which no")
+            print("      servable catalog holds; those versions cannot be a target.")
     else:
         target = local_common
-        print("WARNING: an upstream is UNKNOWN; falling back to the local catalog")
-        print(f"         intersection ({local_common}). This may UNDERSTATE the true target.")
+        print("WARNING: no servable catalog could be enumerated; falling back to the")
+        print(f"         local catalog intersection ({local_common}).")
 
     if [int(x) for x in local_common.split(".")] < [int(x) for x in target.split(".")]:
         print(f"READINESS: local catalogs lag at {local_common} (fork catalog/engine not yet")
         print(f"           synced to {target}). Closing the gap: install {target}, then run")
         print("           upgrade.sh to extract its corpus and re-anchor the rules.")
+        print(f"           Patching {local_common} now needs no gap closure: its catalog is")
+        print("           already servable, so --prepare can record it as the target.")
     else:
         print(f"READINESS: local catalogs are current ({local_common}).")
 
@@ -262,7 +281,7 @@ def main():
     # catalog and the local tweakcc-fixed catalog); RESULT is the upstream target.
     print(f"APPLICABLE: newest version the local clones can patch now (fork catalog and local tweakcc-fixed catalog) = {local_common}")
     if certain:
-        print(f"RESULT: greatest common version (both patchers' upstream support) = {target}")
+        print(f"RESULT: greatest common version (newest servable prompt catalog) = {target}")
         print(f"npm install -g @anthropic-ai/claude-code@{target}")
         return 0
     # A different label on purpose: install.py --prepare accepts only "RESULT:"
