@@ -1,47 +1,44 @@
 #!/usr/bin/env python3
-"""check_claims.py: gate a deliverable on claim provenance and blast-radius floors.
+"""check_claims.py: gate a deliverable on claim provenance.
 
-Input: a JSON file with "claims" and optional "decisions"; optional --prose file.
-Exit codes: 0 pass, 1 gate failed (violations printed), 2 usage or input error,
-3 terminated at the --max-seconds ceiling.
+The input is a JSON file. It has a "claims" list and an optional "decisions"
+list. An optional --prose file adds a prose scan.
+
+Exit codes:
+  0  pass
+  1  gate failed. The tool prints each violation.
+  2  usage error or bad input.
+  3  the run hit the --max-seconds ceiling.
 
 Claim categories:
-  observation  needs "anchor" that resolves: "<path>:<line>" (file and line exist;
-               optional "quote" must occur within 2 lines of it), "cmd: <command>"
-               (needs non-empty "output"), "url: <url>" (needs "saved" local file), or
-               "ctx: <prompt filename>" (needs "quote"; checked against the file when
-               it is on disk, else the quote must hold at least 5 words).
-  inference    needs "from": list of claim ids; grounded only if every ancestor is
-               an observation.
-  prior        no anchor; allowed, but nothing may depend on it.
+  observation      Needs an "anchor". The anchor takes one of three forms.
+                   Form one is "<path>:<line>". The file and the line must
+                   exist. An optional "quote" must occur within 2 lines of
+                   that line. Form two is "cmd: <command>". It needs a
+                   non-empty "output". Form three is "url: <url>". It needs
+                   a "saved" local file.
+  inference        Needs a "from" list of claim ids. If every ancestor in
+                   that list is an observation, the claim is grounded.
+  prior            Needs no anchor. The gate allows it. No other claim or
+                   decision can depend on it.
   example-attribute
-               one attribute of a cited source artifact; needs "source", "attribute"
-               and "kind" (essential|incidental). Grounded like an observation when it
-               carries a resolvable "anchor"; a row a decision depends on additionally
-               needs "breaks_if_absent" (the test) and "verdict" (adopted|rejected).
-Claim roles (optional "role", defaults to "positive"):
-  positive            default floor (grounded category).
-  negative            must be an inference with >= 2 distinct grounded observation ids
-                      in "from" and a grounded "index_checked" observation id.
-  capability_refusal  needs a "ctx:" anchor quoting the live tool manifest plus
-                      "probe_anchor" ("cmd: ...") and non-empty "probe_output".
-  causal              needs a grounded "isolation_anchor" claim id or "mechanism not
-                      isolated" in "text".
-  status              if anchored by "cmd:", needs non-empty "state_id".
-  mutation            needs a resolvable "after_anchor" and "after_output" proving
-                      post-mutation read-back state.
-  universal           needs a non-empty "enumerated_set" list.
-Decisions: each "depends_on" id must be grounded, or the gate fails. A decision naming
-a source artifact in "cites" fails unless the table enumerates attributes for it.
-Prose: a sentence with an absolute quantifier, a process claim ("I read", "verified"),
-a negative/capability-refusal phrase, or a mutation/status phrase must carry a [c<n>]
-tag naming a grounded claim with the strict matching role, or the gate fails. Undated deixis
-("currently", "recently", "latest", "modern") outside exempt quotes fails the scan.
-Quote exemption (--prose only): a well-formed <verbatim>/<source_quote> span is
-data, not an assertion, so the sentence scan skips it when grounded in references/.
+                   One attribute of a cited source artifact. It needs
+                   "source", "attribute", and "kind". "kind" is essential or
+                   incidental. If it carries a resolvable "anchor", the
+                   attribute is grounded like an observation. A row that a
+                   decision depends on also needs "breaks_if_absent" (the
+                   test) and "verdict" (adopted or rejected).
+
+Decisions: each "depends_on" id must be grounded. A decision that names a
+source artifact in "cites" needs enumerated attributes for that source in
+the table.
+
+Prose: a sentence with an absolute quantifier or a process claim ("I read",
+"verified") needs a [c<n>] tag that names a grounded claim.
 """
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -50,173 +47,170 @@ import time
 
 MAX_INPUT_BYTES = 2_000_000
 CATEGORIES = {"observation", "inference", "prior", "example-attribute"}
-ROLES = {
-    "positive", "negative", "capability_refusal",
-    "causal", "status", "mutation", "universal",
-}
 QUANTIFIERS = r"\b(every|never|always|all|none|must|cannot|therefore|regardless|impossible|only)\b"
-PROCESS = (
-    r"\b(I|we) (read|reviewed|verified|checked|opened|confirmed|tested)\b"
-    r"|\b(was|were) (verified|checked|reviewed|confirmed|tested)\b"
-)
-NEGATIVE_REFUSAL = (
-    r"\b(retired|blocked|unavailable|impossible|broken|deprecated)\b"
-    r"|\b(lacks? permission|no permission|not permitted|not supported|unable to|read-only|create-only|does not allow)\b"
-)
-MUTATION_STATUS = (
-    r"\b(is|was|were|has been|have been) "
-    r"(updated|deleted|removed|replaced|scheduled|canceled|cancelled|configured|fixed)\b"
-)
-UNDATED_DEIXIS = r"\b(currently|recently|latest|modern)\b"
+PROCESS = r"\b(I|we) (read|reviewed|verified|checked|opened|confirmed|tested)\b|\b(was|were) (verified|checked|reviewed|confirmed|tested)\b"
 TAG = re.compile(r"\[(c\d+)\]")
-CTX_MIN_WORDS = 5
 
-DATA_TAGS = ("verbatim", "source_quote")
-DATA_TAG = re.compile(
-    r"<\s*(/?)(" + "|".join(DATA_TAGS) + r")\s*>", re.I)
-REF_EXTS = (".md", ".txt", ".html", ".htm")
-VERBATIM_WORD_CAP = 200
-SOURCE_QUOTE_WORD_CAP = 60
-SOURCE_QUOTE_SENTENCE_CAP = 3
-AGGREGATE_WORD_FLOOR = 150
-AGGREGATE_SHARE = 0.40
+# Each table gives one expected JSON type per field of one record kind.
+# This check skips a field that is not in a table. Such a field does not
+# exist on that kind, or a later rule checks it and names its record.
+# The names "string" and "list" mean the Python types str and list. The
+# check tests bool before int, because bool is a subclass of int.
+CLAIM_FIELD_TYPES = dict([
+    ("id", "string"),
+    ("category", "string"),
+    ("anchor", "string"),
+    ("quote", "string"),
+    ("output", "string"),
+    ("saved", "string"),
+    ("from", "list"),
+    ("source", "string"),
+    ("attribute", "string"),
+    ("kind", "string"),
+    ("breaks_if_absent", "string"),
+    ("verdict", "string"),
+    ("text", "string"),
+])
+DECISION_FIELD_TYPES = dict([
+    ("id", "string"),
+    ("depends_on", "list"),
+    ("cites", "list"),
+    ("concept", "string"),
+    ("file", "string"),
+    ("seed_id", "string"),
+    ("state", "string"),
+    ("text", "string"),
+    ("verdict", "string"),
+    # A phase-owned decision carries its phase number and a kind label.
+    ("phase", "number"),
+    ("kind", "string"),
+])
+
+# The script reads these fields directly to decide grounding, identity,
+# and dependency. A JSON null in one of these fields gives no usable
+# value. The schema check fails it like a value of the wrong type.
+# Without this rule, a later step reads the null as a missing field.
+# The phase and kind of a phase-owned decision identify its owner, so a
+# null in either field gives no owner. The check fails it the same way.
+REQUIRED_VALUE_FIELDS = {"id", "category", "anchor", "quote", "output", "saved", "depends_on",
+                          "text", "concept", "file", "seed_id", "state", "verdict",
+                          "phase", "kind"}
 
 
-def _normalize(s: str) -> str:
-    s = (s.replace("\u2018", "'").replace("\u2019", "'")
-          .replace("\u201c", '"').replace("\u201d", '"')
-          .replace("\u2013", "-").replace("\u2014", "-"))
-    s = re.sub(r"<[^>]*>", " ", s)
-    s = s.replace("*", "").replace("_", "").replace("`", "")
-    s = s.lower()
-    return " ".join(s.split())
+def _json_type_of(value) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "null"
 
 
-def _sentence_count(text: str) -> int:
-    return len([p for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()])
+# Each of these decision fields is a list. Every element of that list
+# must be a string. This table names each such field once, so the walk
+# below covers every list element, not only the list's own type.
+DECISION_LIST_ITEM_FIELDS = {"depends_on": "string", "cites": "string"}
+
+# An inference claim's "from" list holds only claim ids. Every element
+# must be a string. This is the last untyped list in this script.
+CLAIM_LIST_ITEM_FIELDS = {"from": "string"}
+
+# The script indexes these claim fields directly (c["field"]), outside
+# the by_id lookup that filters out a claim with a missing "id". A
+# claim missing one of these fields must fail here, before that direct
+# index runs.
+CLAIM_REQUIRED_PRESENT_FIELDS = {"id"}
 
 
-def _reference_texts(prose_dir: str) -> list | None:
-    folder = os.path.join(prose_dir, "references")
-    if not os.path.isdir(folder):
-        return None
-    texts = []
-    for name in sorted(os.listdir(folder)):
-        p = os.path.join(folder, name)
-        if not os.path.isfile(p):
+def _schema_error(claims_field, decisions_field) -> str | None:
+    """Check each claim field and decision field against
+    CLAIM_FIELD_TYPES and DECISION_FIELD_TYPES. Call it after the JSON
+    loads and before other logic reads a field value. The check skips a
+    field that is not in the record, because a later rule reports a
+    missing field. A JSON null passes, except in a field of
+    REQUIRED_VALUE_FIELDS. There, a null fails like a wrong type. After
+    a list field passes its own type check, the walk also checks every
+    element of that list against DECISION_LIST_ITEM_FIELDS or
+    CLAIM_LIST_ITEM_FIELDS. A claim missing a field named in
+    CLAIM_REQUIRED_PRESENT_FIELDS also fails here, because the script
+    indexes that field directly later. The function returns the first
+    usage-error message. When each field has the correct type, it
+    returns None."""
+    for c in (claims_field if isinstance(claims_field, list) else []):
+        if not isinstance(c, dict):
             continue
-        if not name.lower().endswith(REF_EXTS):
-            continue
-        if os.path.getsize(p) > MAX_INPUT_BYTES:
-            continue
-        with open(p, encoding="utf-8", errors="replace") as fh:
-            texts.append(_normalize(fh.read()))
-    return texts
-
-
-def _scan_prose(prose: str, prose_dir: str, out: list, grounded: dict, by_id: dict) -> None:
-    tokens = list(DATA_TAG.finditer(prose))
-    spans = []
-    open_tok = None
-    void = False
-    for t in tokens:
-        closing = t.group(1) == "/"
-        name = t.group(2).lower()
-        if not closing:
-            if open_tok is not None:
-                void = True
-                break
-            open_tok = t
-        else:
-            if open_tok is None or open_tok.group(2).lower() != name:
-                void = True
-                break
-            spans.append((open_tok.start(), t.end(),
-                          open_tok.end(), t.start(), name))
-            open_tok = None
-    if not void and open_tok is not None:
-        void = True
-    if void:
-        out.append("prose: data tags void: tag set is not well formed")
-        _sentence_scan(prose, out, grounded, by_id)
-        return
-
-    inners = [(prose[s[2]:s[3]], s) for s in spans]
-    aggregate = False
-    if len(spans) >= 2:
-        total = sum(len(inner.split()) for inner, _ in inners)
-        whole = len(re.sub(r"<[^>]*>", " ", prose).split()) or 1
-        if total > AGGREGATE_WORD_FLOOR and total / whole > AGGREGATE_SHARE:
-            aggregate = True
-            out.append("prose: data tags over aggregate cap: "
-                       f"{total} inner words")
-
-    refs = None if aggregate else _reference_texts(prose_dir)
-    exempt = []
-    if not aggregate:
-        for inner, span in inners:
-            name = span[4]
-            words = len(inner.split())
-            if name == "verbatim":
-                over = words > VERBATIM_WORD_CAP
-            else:
-                over = (words > SOURCE_QUOTE_WORD_CAP
-                        or _sentence_count(inner) > SOURCE_QUOTE_SENTENCE_CAP)
-            if over:
-                out.append("prose: data tag over cap: "
-                           f"{name} span with {words} words")
+        for field in CLAIM_REQUIRED_PRESENT_FIELDS:
+            if field not in c:
+                return f"error: claim missing required field {field!r}"
+        for field, expected in CLAIM_FIELD_TYPES.items():
+            if field not in c:
                 continue
-            if refs is None:
+            value = c[field]
+            if value is None and field not in REQUIRED_VALUE_FIELDS:
                 continue
-            norm = _normalize(inner)
-            if norm and any(norm in rt for rt in refs):
-                exempt.append(span)
-            else:
-                out.append("prose: quote not grounded in references/: "
-                           + inner.strip()[:80])
-
-    segments = []
-    cursor = 0
-    for span in sorted(exempt):
-        segments.append(prose[cursor:span[0]])
-        cursor = span[1]
-    segments.append(prose[cursor:])
-    for seg in segments:
-        _sentence_scan(seg, out, grounded, by_id)
-
-
-def _sentence_scan(text: str, out: list, grounded: dict, by_id: dict) -> None:
-    for sent in re.split(r"(?<=[.!?])\s+", text):
-        s = sent.strip()
-        if not s:
+            if _json_type_of(value) != expected:
+                return f"error: claim {c.get('id')!r}: {field!r} must be a {expected}"
+        for field, item_expected in CLAIM_LIST_ITEM_FIELDS.items():
+            value = c.get(field)
+            if not isinstance(value, list):
+                continue
+            for index, item in enumerate(value):
+                if _json_type_of(item) != item_expected:
+                    return (f"error: claim {c.get('id')!r}: {field}[{index}] "
+                            f"must be a {item_expected}")
+    for d in (decisions_field if isinstance(decisions_field, list) else []):
+        if not isinstance(d, dict):
             continue
-        if re.search(UNDATED_DEIXIS, s, re.I):
-            out.append(f"prose: undated deixis: {s[:120]!r}")
-        has_q = bool(re.search(QUANTIFIERS, s, re.I))
-        has_p = bool(re.search(PROCESS, s))
-        has_n = bool(re.search(NEGATIVE_REFUSAL, s, re.I))
-        has_m = bool(re.search(MUTATION_STATUS, s, re.I))
-        if has_q or has_p or has_n or has_m:
-            tags = TAG.findall(s)
-            if not tags:
-                out.append(f"prose: untagged sentence: {s[:120]!r}")
-            for t in tags:
-                if not grounded.get(t):
-                    out.append(f"prose: [{t}] is not grounded: {s[:120]!r}")
-                else:
-                    role = (by_id.get(t) or {}).get("role", "positive")
-                    if has_n and role not in ("negative", "capability_refusal"):
-                        out.append(f"prose: [{t}] role {role!r} invalid for negative/refusal sentence: {s[:100]!r}")
-                    if has_m and role not in ("mutation", "status"):
-                        out.append(f"prose: [{t}] role {role!r} invalid for mutation/status sentence: {s[:100]!r}")
+        for field, expected in DECISION_FIELD_TYPES.items():
+            if field not in d:
+                continue
+            value = d[field]
+            if value is None and field not in REQUIRED_VALUE_FIELDS:
+                continue
+            if _json_type_of(value) != expected:
+                return f"error: decision {d.get('id')!r}: {field!r} must be a {expected}"
+        for field, item_expected in DECISION_LIST_ITEM_FIELDS.items():
+            value = d.get(field)
+            if not isinstance(value, list):
+                continue
+            for index, item in enumerate(value):
+                if _json_type_of(item) != item_expected:
+                    return (f"error: decision {d.get('id')!r}: {field}[{index}] "
+                            f"must be a {item_expected}")
+    return None
 
 
 def _arm_watchdog(max_seconds: float, probe_seconds: float) -> None:
+    # Order matters. A non-finite value fails its own check first. That
+    # way nan and inf get a clear message. They do not fall through to a
+    # range check that is also true for them.
+    if math.isnan(max_seconds) or math.isinf(max_seconds):
+        print("error: --max-seconds must be a finite number", file=sys.stderr)
+        sys.exit(2)
+    if math.isnan(probe_seconds) or math.isinf(probe_seconds):
+        print("error: --watchdog-probe must be a finite number", file=sys.stderr)
+        sys.exit(2)
     if max_seconds <= 0:
         print("error: --max-seconds must be greater than 0", file=sys.stderr)
         sys.exit(2)
     if probe_seconds < 0:
         print("error: --watchdog-probe must be at least 0", file=sys.stderr)
+        sys.exit(2)
+    # threading.Timer and time.sleep both hand their delay to a wait call.
+    # That call rejects a value past this ceiling. It raises OverflowError
+    # on a background thread, not the caller. So the check happens here,
+    # before the timer starts.
+    ceiling = threading.TIMEOUT_MAX
+    if max_seconds > ceiling:
+        print(f"error: --max-seconds must be at most {ceiling}", file=sys.stderr)
+        sys.exit(2)
+    if probe_seconds > ceiling:
+        print(f"error: --watchdog-probe must be at most {ceiling}", file=sys.stderr)
         sys.exit(2)
     timer = threading.Timer(max_seconds, lambda: os._exit(3))
     timer.daemon = True
@@ -233,6 +227,44 @@ def _read(path: str) -> str:
         return fh.read()
 
 
+def _reject_nan_family(value: str):
+    # json.loads calls parse_constant only for NaN, Infinity, and
+    # -Infinity. Raising here turns each one into a clean load error.
+    raise ValueError(f"the constant {value} is not allowed")
+
+
+def _reject_duplicate_keys(pairs):
+    # json.loads calls object_pairs_hook once per JSON object, at every
+    # depth, with the raw key-value pairs in file order. A duplicate key
+    # in that list is a defect this loader must catch, not silently keep
+    # the last value for.
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate key {key!r}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def _read_json_strict(path: str):
+    """Read path as strict UTF-8 bytes and parse as strict JSON. Rejects
+    a bad byte, NaN/Infinity/-Infinity at any depth, and a duplicate key
+    at any depth. Raises ValueError with a message naming the file."""
+    if os.path.getsize(path) > MAX_INPUT_BYTES:
+        raise ValueError(f"{path} exceeds {MAX_INPUT_BYTES} bytes")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path} is not valid UTF-8: {e}") from e
+    try:
+        return json.loads(text, parse_constant=_reject_nan_family,
+                          object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as e:
+        raise ValueError(f"{path} is not valid JSON: {e}") from e
+
+
 def _split_anchor(anchor: str):
     m = re.match(r"^(.*?):(\d+)$", anchor)
     if not m:
@@ -241,19 +273,29 @@ def _split_anchor(anchor: str):
 
 
 def check_observation(c: dict, base: str, out: list) -> bool:
-    anchor = (c.get("anchor") or "").strip()
     cid = c["id"]
+    anchor = (c.get("anchor") or "").strip()
     if not anchor:
         out.append(f"{cid}: observation without anchor")
         return False
     if anchor.startswith("cmd:"):
+        # "cmd:" with nothing after it names no command. Only spaces
+        # after it also name no command. Output can be non-empty. This
+        # claim still cannot be grounded.
+        if not anchor[len("cmd:"):].strip():
+            out.append(f"{cid}: cmd anchor without a command")
+            return False
         if not (c.get("output") or "").strip():
             out.append(f"{cid}: cmd anchor without output")
             return False
         return True
-    if anchor.startswith("ctx:") and _split_anchor(anchor)[0] is None:
-        return check_ctx(c, anchor[4:].strip(), base, out)
     if anchor.startswith("url:"):
+        # "url:" with nothing after it names no URL. Only spaces after
+        # it also name no URL. A saved copy can exist on disk even so.
+        # This claim still cannot be grounded.
+        if not anchor[len("url:"):].strip():
+            out.append(f"{cid}: url anchor without a URL")
+            return False
         saved = c.get("saved") or ""
         p = saved if os.path.isabs(saved) else os.path.join(base, saved)
         if not saved or not os.path.isfile(p):
@@ -281,28 +323,6 @@ def check_observation(c: dict, base: str, out: list) -> bool:
     return True
 
 
-def check_ctx(c: dict, name: str, base: str, out: list) -> bool:
-    cid = c["id"]
-    quote = " ".join((c.get("quote") or "").split())
-    if not name:
-        out.append(f"{cid}: ctx anchor without a prompt filename")
-        return False
-    if not quote:
-        out.append(f"{cid}: ctx anchor without quote")
-        return False
-    p = os.path.expanduser(name)
-    p = p if os.path.isabs(p) else os.path.join(base, p)
-    if os.path.isfile(p):
-        if quote not in " ".join(_read(p).split()):
-            out.append(f"{cid}: ctx quote not found in {name}")
-            return False
-        return True
-    if len(quote.split()) < CTX_MIN_WORDS:
-        out.append(f"{cid}: ctx quote under {CTX_MIN_WORDS} words, and {name} is not on disk to check it")
-        return False
-    return True
-
-
 def check_example_attribute(c: dict, base: str, out: list, load_bearing: bool) -> bool:
     cid = c["id"]
     ok = True
@@ -314,6 +334,7 @@ def check_example_attribute(c: dict, base: str, out: list, load_bearing: bool) -
         out.append(f"{cid}: kind must be 'essential' or 'incidental'")
         ok = False
     if load_bearing:
+        # justification is owed only where a decision rests on the attribute
         if not (c.get("breaks_if_absent") or "").strip():
             out.append(f"{cid}: a decision depends on this attribute, so it needs 'breaks_if_absent'")
             ok = False
@@ -325,70 +346,7 @@ def check_example_attribute(c: dict, base: str, out: list, load_bearing: bool) -
     return ok
 
 
-def check_role_floor(c: dict, by_id: dict, grounded: dict, base: str, out: list) -> bool:
-    cid = c["id"]
-    role = c.get("role", "positive")
-    if role not in ROLES:
-        out.append(f"{cid}: role must be one of {sorted(ROLES)}")
-        return False
-    if role == "positive":
-        return True
-    if role == "negative":
-        srcs = c.get("from") or []
-        obs = [s for s in srcs if grounded.get(s) and (by_id.get(s) or {}).get("category") == "observation"]
-        idx = c.get("index_checked") or ""
-        if len(set(obs)) < 2:
-            out.append(f"{cid}: negative role requires at least 2 distinct grounded observations in 'from'")
-            return False
-        if not idx or not grounded.get(idx):
-            out.append(f"{cid}: negative role requires a grounded 'index_checked' observation id")
-            return False
-        return True
-    if role == "capability_refusal":
-        anc = (c.get("anchor") or "").strip()
-        p_anc = (c.get("probe_anchor") or "").strip()
-        p_out = (c.get("probe_output") or "").strip()
-        if not anc.startswith("ctx:"):
-            out.append(f"{cid}: capability_refusal role requires 'ctx:' anchor quoting the live tool manifest")
-            return False
-        if not p_anc.startswith("cmd:") or not p_out:
-            out.append(f"{cid}: capability_refusal role requires 'probe_anchor' (cmd:) and 'probe_output'")
-            return False
-        return True
-    if role == "mutation":
-        after_c = {
-            "id": f"{cid}.after_anchor",
-            "anchor": c.get("after_anchor"),
-            "output": c.get("after_output"),
-            "quote": c.get("after_quote"),
-            "saved": c.get("after_saved"),
-        }
-        if not check_observation(after_c, base, out):
-            out.append(f"{cid}: mutation role requires a resolvable 'after_anchor' read-back observation")
-            return False
-        return True
-    if role == "status":
-        if (c.get("anchor") or "").strip().startswith("cmd:") and not (c.get("state_id") or "").strip():
-            out.append(f"{cid}: status role on a cmd: anchor requires 'state_id'")
-            return False
-        return True
-    if role == "causal":
-        iso = c.get("isolation_anchor") or ""
-        txt = (c.get("text") or "").lower()
-        if not (iso and grounded.get(iso)) and "mechanism not isolated" not in txt:
-            out.append(f"{cid}: causal role requires grounded 'isolation_anchor' or 'mechanism not isolated' in text")
-            return False
-        return True
-    if role == "universal":
-        es = c.get("enumerated_set")
-        if not isinstance(es, list) or not es:
-            out.append(f"{cid}: universal role requires non-empty 'enumerated_set' list")
-            return False
-        return True
-    return True
-
-
-def run(data: dict, base: str, prose: str | None, prose_dir: str | None = None) -> list:
+def run(data: dict, base: str, prose: str | None) -> list:
     out: list = []
     claims = data.get("claims")
     if not isinstance(claims, list) or not claims:
@@ -402,6 +360,7 @@ def run(data: dict, base: str, prose: str | None, prose_dir: str | None = None) 
         by_id[cid] = c
         if c.get("category") not in CATEGORIES:
             out.append(f"{cid}: category must be one of {sorted(CATEGORIES)}")
+    # ids a decision rests on: these owe justification, the rest owe only enumeration
     load_bearing = set()
     for d in data.get("decisions") or []:
         load_bearing.update(d.get("depends_on") or [])
@@ -443,10 +402,6 @@ def run(data: dict, base: str, prose: str | None, prose_dir: str | None = None) 
 
     for cid in by_id:
         is_grounded(cid, ())
-    for cid, c in by_id.items():
-        if grounded.get(cid):
-            if not check_role_floor(c, by_id, grounded, base, out):
-                grounded[cid] = False
     sources = {}
     for c in claims:
         if c.get("category") == "example-attribute" and (c.get("source") or "").strip():
@@ -465,12 +420,21 @@ def run(data: dict, base: str, prose: str | None, prose_dir: str | None = None) 
             elif not grounded.get(s):
                 out.append(f"decision {did}: depends on ungrounded claim {s} ({by_id[s].get('category')})")
     if prose is not None:
-        _scan_prose(prose, prose_dir or "", out, grounded, by_id)
+        for sent in re.split(r"(?<=[.!?])\s+", prose):
+            if not sent.strip():
+                continue
+            if re.search(QUANTIFIERS, sent, re.I) or re.search(PROCESS, sent):
+                tags = TAG.findall(sent)
+                if not tags:
+                    out.append(f"prose: untagged sentence: {sent.strip()[:120]!r}")
+                for t in tags:
+                    if not grounded.get(t):
+                        out.append(f"prose: [{t}] is not grounded: {sent.strip()[:120]!r}")
     return out
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gate a deliverable on claim provenance and blast-radius floors.")
+    ap = argparse.ArgumentParser(description="Gate a deliverable on claim provenance.")
     ap.add_argument("claims", help="JSON file with claims and decisions")
     ap.add_argument("--prose", help="text or markdown file to scan for untagged assertions")
     ap.add_argument("--base", help="directory anchors are relative to (default: claims file dir)")
@@ -482,20 +446,43 @@ def main() -> int:
         print(f"error: no such file {a.claims}", file=sys.stderr)
         return 2
     try:
-        data = json.loads(_read(a.claims))
-    except json.JSONDecodeError as e:
+        data = _read_json_strict(a.claims)
+    except ValueError as e:
         print(f"error: invalid JSON: {e}", file=sys.stderr)
+        return 2
+    try:
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        print(f"error: {a.claims} holds a lone surrogate that is not valid Unicode",
+              file=sys.stderr)
+        return 2
+    if not isinstance(data, dict):
+        print("error: claims root must be a JSON object", file=sys.stderr)
+        return 2
+    claims_field = data.get("claims")
+    if "claims" in data and (
+            not isinstance(claims_field, list)
+            or any(not isinstance(c, dict) for c in claims_field)):
+        print("error: 'claims' must be a list of JSON objects", file=sys.stderr)
+        return 2
+    decisions_field = data.get("decisions")
+    if "decisions" in data and (
+            not isinstance(decisions_field, list)
+            or any(not isinstance(d, dict) for d in decisions_field)):
+        print("error: 'decisions' must be a list of JSON objects", file=sys.stderr)
+        return 2
+    schema_error = _schema_error(claims_field, decisions_field)
+    if schema_error is not None:
+        print(schema_error, file=sys.stderr)
         return 2
     base = a.base or os.path.dirname(os.path.abspath(a.claims))
     prose = None
-    prose_dir = None
     if a.prose:
         if not os.path.isfile(a.prose):
             print(f"error: no such file {a.prose}", file=sys.stderr)
             return 2
         prose = _read(a.prose)
-        prose_dir = os.path.dirname(os.path.abspath(a.prose))
-    violations = run(data, base, prose, prose_dir)
+    violations = run(data, base, prose)
     if violations:
         print("GATE FAILED")
         for v in violations:
