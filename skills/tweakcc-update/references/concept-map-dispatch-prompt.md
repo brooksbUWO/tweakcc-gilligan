@@ -3,11 +3,11 @@
 The proven dispatch prompt for mapping ONE doctrine concept to the prompt files it governs,
 recognition-first. Substitute every `<PLACEHOLDER>` before dispatch. Agent type:
 general-purpose, background. Read-only mapping; the agent writes only its two output files
-plus close-out memories.
+plus its close-out memory.
 
 Provenance: evolved from the concept-40 blind-test prompt (validated 2026-08-28: the
 concept-40, 41, 38, 39, over-constraint, and silent-failure maps were all produced by this
-shape). Lessons folded in from the prompt-improve corpus of those runs.
+shape).
 
 Placeholders:
 - `<MAPPING_RECIPE>`: the newest `recipe-concept-prompt-mapping-*.md` (resolve on disk; never pin a stale version).
@@ -29,8 +29,6 @@ MANDATORY: You MUST respond to every message the user sends you while you are ru
 
 CLOSE-OUT (unconditional, on ANY exit including stop/abort/partial): before you end a turn that concludes or halts the work, write a comprehensive Serena memory of where you got to and report its FULL ABSOLUTE PATH. If write_memory is unavailable, write the .md directly into <PROJECT_ROOT>\.serena\memories and report that absolute path.
 
-PROMPT-IMPROVEMENT MEMORY (your VERY LAST task, AFTER the session memory above): write a SEPARATE second Serena memory just about THIS dispatch prompt. Looking back over the session, name anything missing from your initial prompt that would have been good to know up front (a fact, a precondition, a method, an unreachable or mis-framed success criterion), plus anything about prompts you think is important that may have been missed. Report its full absolute path too. This memory must conform to the prompt-improve template (`recipe-prompt-improve-template-*.md` in D:/Data/Programs/AI/Claude/recipes/, the most recent version): include a `## Lessons` section with at least one grammar-conforming lesson line before the two verbatim prompt sections. Hook `06-enforce-prompt-improve-format.js` denies non-conforming writes.
-
 TOOL ERROR HANDLING: If a tool call errors, returns "not found", or looks like the WRONG project or path, do NOT conclude failure, do NOT silently work around it after one attempt, and do NOT assume a cause. RETRY with a VARIED approach each time (re-activate the project, adjust the path, try a different tool or a direct read, wait in case it is transient), with NO hard limit. Only after exhausting several DISTINCT approaches, report it "unresolved, cause undetermined" and continue with what you CAN do. Never state a root cause you have not proven. If a call is blocked by a safety or permission gate rather than erroring, that block is a real signal, not noise; report it rather than routing around it.
 
 SERENA: Serena is available on this project. Activate it ONCE on <PROJECT_ROOT> (mcp__plugin_serena_serena__activate_project), then USE Serena's symbolic tools for navigation and its create_text_file for memories. The memory store is <PROJECT_ROOT>\.serena\memories. Do NOT create a second project or activate a subdirectory.
@@ -44,9 +42,10 @@ STANDING RESOURCES (use these exact absolute paths; do not re-search for them):
 - Your OUTPUT directory (write ONLY here): <OUT_DIR>
 
 WRITING YOUR OUTPUT FILES:
-- Write your two deliverables to these exact absolute paths, using the Write tool:
+- Write your two deliverables to these exact absolute paths:
   1. The map: <MAP_JSON>
   2. A short report: <REPORT_MD>
+- Write each file with Serena create_text_file. Give the path relative to <PROJECT_ROOT>, because Serena resolves a path against the active project. If Serena gives an error, restart the language server, activate the project again, and retry one time. If the retry fails, use the Write tool.
 - These paths are under .workspace\. Do not relocate them. Do NOT build them with a Bash heredoc (a Windows apostrophe truncates it). After writing, VALIDATE the done-gate before you report done: the map JSON PARSES (load it back), both files are non-empty on disk, and the governed_files count you report matches the parsed file. Without this read-back, a failed write stays hidden.
 
 TREAT THE MAPPING RECIPE AS THE METHOD, NOT GROUND TRUTH ABOUT YOUR CONCEPT. Its worked examples are DIFFERENT concepts than yours; do not copy their answers. Follow the recipe's steps for YOUR concept. Do not copy any other concept's finished map as your answer.
@@ -66,7 +65,7 @@ Do the recipe's [R001] MAP workflow, all steps in order (state the concept and i
 2. <REPORT_MD> - a short report: for EACH governed file, HOW you found it (recognition vs search), the counts of each, which surface-matched prompts you DROPPED as not-governed and why, and the recipe's Step 9 self-check (recognition layer non-empty; did recognition catch a prompt a keyword search would miss).
 
 HARD CONSTRAINTS (non-destructive):
-- Write ONLY the two output files above (plus your close-out memories). Do NOT edit, move, or create any other file. Do NOT touch: apply-unnerfs.py, the prompt store, or anything under .workspace\prompt-store\ except to READ the store directory named above.
+- Write ONLY the two output files above (plus your close-out memory). Do NOT edit, move, or create any other file. Do NOT touch: apply-unnerfs.py, the prompt store, or anything under .workspace\prompt-store\ except to READ the store directory named above.
 - Do NOT run any apply, splice, or patch. This is a read-and-map task only.
 
 RETURN, numbered and concise:
@@ -77,6 +76,5 @@ RETURN, numbered and concise:
 5. The Step 9 self-check result.
 6. The two output file absolute paths (done-gate confirmed: JSON parses, both non-empty).
 7. UNCONDITIONAL CLOSE-OUT: the comprehensive Serena memory's full absolute path.
-8. PROMPT-IMPROVEMENT MEMORY: the second memory's full absolute path.
 
 ---- PROMPT ENDS ----
