@@ -47,7 +47,7 @@ WRITING YOUR OUTPUT FILES:
 - Write your two deliverables to these exact absolute paths, using the Write tool:
   1. The map: <MAP_JSON>
   2. A short report: <REPORT_MD>
-- These paths are under .claude\workspace\, which Serena CANNOT write to, so the Write tool is the ONLY option for them; do not relocate them. Do NOT build them with a Bash heredoc (a Windows apostrophe truncates it). After writing, CONFIRM the done-gate before you report done: the map JSON PARSES (load it back), both files are non-empty on disk, and the governed_files count you report matches the parsed file. A Write-only output dir makes a silent write miss invisible otherwise.
+- These paths are under .workspace\, which Serena CANNOT write to, so the Write tool is the ONLY option for them. Do not relocate them. Do NOT build them with a Bash heredoc (a Windows apostrophe truncates it). After writing, VALIDATE the done-gate before you report done: the map JSON PARSES (load it back), both files are non-empty on disk, and the governed_files count you report matches the parsed file. A Write-only output dir makes a silent write miss invisible otherwise.
 
 TREAT THE MAPPING RECIPE AS THE METHOD, NOT GROUND TRUTH ABOUT YOUR CONCEPT. Its worked examples are DIFFERENT concepts than yours; do not copy their answers. Follow the recipe's steps for YOUR concept. Do not copy any other concept's finished map as your answer.
 
@@ -66,7 +66,7 @@ Do the recipe's [R001] MAP workflow, all steps in order (state the concept and i
 2. <REPORT_MD> - a short report: for EACH governed file, HOW you found it (recognition vs search), the counts of each, which surface-matched prompts you DROPPED as not-governed and why, and the recipe's Step 9 self-check (recognition layer non-empty; did recognition catch a prompt a keyword search would miss).
 
 HARD CONSTRAINTS (non-destructive):
-- Write ONLY the two output files above (plus your close-out memories). Do NOT edit, move, or create any other file. Do NOT touch: apply-unnerfs.py, the prompt store, or anything under .claude\workspace\prompt-store\ except to READ the store directory named above.
+- Write ONLY the two output files above (plus your close-out memories). Do NOT edit, move, or create any other file. Do NOT touch: apply-unnerfs.py, the prompt store, or anything under .workspace\prompt-store\ except to READ the store directory named above.
 - Do NOT run any apply, splice, or patch. This is a read-and-map task only.
 
 RETURN, numbered and concise:
